@@ -2380,7 +2380,7 @@ export interface components {
         };
         DocumentAiStatusDto: {
             /** @enum {string} */
-            provider: "commandcode" | "openai";
+            provider: "commandcode" | "openai" | "groq";
             embeddingModel: string;
             configured: boolean;
             canManage: boolean;

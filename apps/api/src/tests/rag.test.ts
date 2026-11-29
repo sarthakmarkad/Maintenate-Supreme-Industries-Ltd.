@@ -672,3 +672,81 @@ test("immediate replies match only whole-message small talk and never consume a 
     !documentFollowup("continue", [{ ...documentHistory[0], mode: "GENERAL" }]),
   );
 });
+
+test("transcript catalog then plural summary requests resolve a scoped approved pair", async () => {
+  const { catalogRequest, explicitDocumentSummary, selectSummaryReferences } =
+    await import("../rag/planning");
+  const references = [
+    {
+      title: "WH-C Temperature Inspection SOP",
+      filename: "inspection.pdf",
+      documentId: "inspection",
+    },
+    {
+      title: "Blown Film Setup Manual",
+      filename: "setup.pdf",
+      documentId: "setup",
+    },
+  ] as Parameters<typeof selectSummaryReferences>[1];
+  const catalog = "what sop and manuals do u have in your context";
+  assert(catalogRequest(catalog));
+  const history = [
+    {
+      question: catalog,
+      answer: "",
+      mode: "DOCUMENTS" as const,
+      referenceIds: ["inspection", "setup"],
+    },
+  ];
+  for (const question of [
+    "what so botht the documents have provide me a summary on what botht the documents include",
+    "summarise boht the document",
+    "summarize the whc temperature inspection as well as blown film setup manual as well",
+  ]) {
+    assert(!catalogRequest(question));
+    assert(explicitDocumentSummary(question));
+    assert.deepEqual(
+      selectSummaryReferences(question, references, history),
+      references,
+    );
+  }
+  assert.deepEqual(
+    selectSummaryReferences(
+      "Summarize both documents",
+      references.slice(0, 1),
+      history,
+    ),
+    [],
+  );
+  assert.deepEqual(
+    selectSummaryReferences("Summarize the uploaded document", references, []),
+    [],
+  );
+});
+
+test("natural document follow-up routing requires current displayed context", async () => {
+  const { catalogRequest, contextualRequest, normalizeDocumentWording } =
+    await import("../rag/planning");
+  const documentTurn = [
+    {
+      question: "List approved manuals",
+      answer: "",
+      mode: "DOCUMENTS" as const,
+    },
+  ];
+  assert(catalogRequest("Show approved mauals"));
+  assert(!catalogRequest("What does the manual say about available settings?"));
+  assert.equal(
+    normalizeDocumentWording("summery of the refercnes"),
+    "summary of the references",
+  );
+  assert.deepEqual(
+    contextualRequest("What about the second one?", documentTurn),
+    { kind: "ordinal", position: 1 },
+  );
+  assert.equal(
+    contextualRequest("What about the weather?", documentTurn),
+    null,
+  );
+  assert.equal(contextualRequest("What do these cover?", []), null);
+});

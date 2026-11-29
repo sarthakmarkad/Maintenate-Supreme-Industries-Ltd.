@@ -39,6 +39,7 @@
     "dev:embeddings": "node scripts/local-embeddings.mjs",
     "test:ai:live": "npm run build:api && node --env-file-if-exists=.env tests/live/document-ai.mjs",
     "test:ai:keyword": "npm run build:api && node --env-file-if-exists=.env tests/live/document-ai.mjs --keyword",
+    "test:ai:groq": "npm run build:api && node --env-file-if-exists=.env tests/live/document-ai.mjs --groq",
     "test:rca:live": "npm run build:api && node --env-file-if-exists=.env tests/live/rca-drafting.mjs",
     "ai:setup": "node scripts/local-embeddings.mjs --setup",
     "test:ai:evaluate": "npm run build:api && node --env-file-if-exists=.env tests/live/chatbot-evaluation.mjs",

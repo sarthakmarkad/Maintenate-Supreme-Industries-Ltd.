@@ -9,7 +9,11 @@ export interface RcaAi {
   generate(evidence: RcaSnapshot): Promise<unknown>;
 }
 export function rcaSettings(config: Config) {
-  const selected = settings(config);
+  const selected = settings(
+    config.DOCUMENT_AI_PROVIDER === "groq"
+      ? { ...config, DOCUMENT_AI_PROVIDER: "commandcode" }
+      : config,
+  );
   return {
     provider: selected.provider,
     model: selected.answerModel,

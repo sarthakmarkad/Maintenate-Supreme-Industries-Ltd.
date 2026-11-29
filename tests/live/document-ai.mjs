@@ -1,9 +1,10 @@
-// Opt-in paid-provider acceptance. All application fixtures are confined to *_test.
+// Opt-in real-provider acceptance. All application fixtures are confined to *_test.
 import "dotenv/config";
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { writeFile, mkdir } from "node:fs/promises";
 import { createRequire } from "node:module";
+import { setTimeout as delay } from "node:timers/promises";
 const require = createRequire(import.meta.url);
 const { PrismaClient, Role } = require("@prisma/client");
 const { Test } = require("@nestjs/testing");
@@ -15,7 +16,12 @@ const { VERIFIER } = require("../../apps/api/dist/auth");
 const { DocumentIndexer } = require("../../apps/api/dist/rag/indexer");
 const { settings } = require("../../apps/api/dist/rag/policy");
 const { textPdf } = require("../../apps/api/dist/tests/rag-fixture");
-const keyword = process.argv.includes("--keyword");
+const groq = process.argv.includes("--groq");
+const keyword = groq || process.argv.includes("--keyword");
+const provider = groq ? "groq" : "commandcode";
+const providerOrigin = groq
+  ? "https://api.groq.com/openai/v1/"
+  : "https://api.commandcode.ai/provider/v1/";
 const owner = process.env.TEST_DATABASE_URL,
   runtime = process.env.TEST_RUNTIME_DATABASE_URL;
 if (
@@ -26,25 +32,45 @@ if (
   new URL(owner).pathname !== new URL(runtime).pathname
 )
   throw Error("Live AI acceptance requires the isolated *_test database.");
-if (!process.env.COMMANDCODE_API_KEY)
+if (
+  groq &&
+  (!process.env.GROQ_API_KEY || process.env.GROQ_ZDR_CONFIRMED !== "true")
+)
+  throw Error(
+    "Configure a Groq API key and confirm organization Zero Data Retention first.",
+  );
+if (!groq && !process.env.COMMANDCODE_API_KEY)
   throw Error("Configure the backend CommandCode key first.");
 const db = new PrismaClient({ datasources: { db: { url: owner } } });
 let app,
   localEmbeddingRequests = 0;
 const actualFetch = global.fetch,
   usage = [];
+let groqTestQueue = Promise.resolve();
 global.fetch = async (url, init) => {
   const target = String(url);
   if (
-    !target.startsWith("https://api.commandcode.ai/provider/v1/") &&
+    target !== providerOrigin + "chat/completions" &&
     !(!keyword && target.startsWith("http://127.0.0.1:11434/"))
   )
     throw Error("Unexpected provider in live acceptance");
   if (target.startsWith("http://127.0.0.1:11434/") && target.endsWith("/embed"))
     localEmbeddingRequests++;
-  const started = Date.now();
-  const response = await actualFetch(url, init);
-  if (target.includes("commandcode")) {
+  if (target !== providerOrigin + "chat/completions")
+    return actualFetch(url, init);
+  if (!groq) return recordInference(url, init);
+  // Isolated acceptance shares one free token budget across parallel summaries.
+  const run = groqTestQueue.then(() => recordInference(url, init));
+  groqTestQueue = run.then(
+    () => undefined,
+    () => undefined,
+  );
+  return run;
+};
+async function recordInference(url, init) {
+  for (let attempt = 0; ; attempt++) {
+    const started = Date.now();
+    const response = await actualFetch(url, init);
     const body = await response
       .clone()
       .json()
@@ -56,9 +82,22 @@ global.fetch = async (url, init) => {
       finishReason: body?.choices?.[0]?.finish_reason,
       usage: body?.usage,
     });
+    // Keep the synthetic suite within the Free plan's token window.
+    // Application requests still report a rate limit immediately.
+    const retrySeconds = Number(response.headers.get("retry-after"));
+    if (
+      !groq ||
+      response.status !== 429 ||
+      attempt >= 3 ||
+      !Number.isFinite(retrySeconds) ||
+      retrySeconds <= 0 ||
+      retrySeconds > 15
+    )
+      return response;
+    await response.body?.cancel();
+    await delay((retrySeconds + 1) * 1000, undefined, { signal: init.signal });
   }
-  return response;
-};
+}
 try {
   const org = await db.organization.create({
     data: {
@@ -100,7 +139,7 @@ try {
     ...process.env,
     NODE_ENV: "test",
     DATABASE_URL: runtime,
-    DOCUMENT_AI_PROVIDER: "commandcode",
+    DOCUMENT_AI_PROVIDER: provider,
     DOCUMENT_RETRIEVAL_MODE: keyword ? "keyword" : "hybrid",
     DOCUMENT_AI_ENABLED: "true",
     OPENAI_API_KEY: "",
@@ -200,7 +239,7 @@ try {
     .runOnce({ orgId: org.id, machineId: machine.id });
   const status = (await get(assistant + "/status", "operator").expect(200))
     .body;
-  assert.equal(status.provider, "commandcode");
+  assert.equal(status.provider, provider);
   assert.equal(status.ready, 1);
   assert.equal(status.items[0].pages, 2);
   const answer = (
@@ -211,7 +250,7 @@ try {
       })
       .expect(200)
   ).body;
-  assert.equal(answer.status, "ANSWERED");
+  assert.equal(answer.status, "ANSWERED", answer.reason ?? answer.message);
   assert(answer.statements.some((s) => /amber/i.test(s.text)));
   assert(answer.sources.some((s) => s.page === 1));
   const firstChatRequest = {
@@ -336,12 +375,99 @@ try {
     "NO_APPROVED_DOCUMENTS",
   );
   assert.equal(usage.length, before);
+  if (groq) {
+    for (const fixture of [
+      {
+        title: "TEST Alpha Inspection SOP",
+        kind: "SOP",
+        detail: "The demonstration inspection label is violet.",
+      },
+      {
+        title: "TEST Beta Setup Manual",
+        kind: "MANUAL",
+        detail: "The demonstration setup label is orange.",
+      },
+    ]) {
+      const upload = (
+        await post(docs, "admin")
+          .field("requestId", randomUUID())
+          .field("version", "0")
+          .field("title", fixture.title)
+          .field("kind", fixture.kind)
+          .field("description", "Synthetic Groq acceptance fixture")
+          .attach(
+            "file",
+            await textPdf([
+              `TEST UNAPPROVED TRAINING DRAFT. This synthetic reference is for software testing only. ${fixture.detail} No actual machine operating limits are supplied.`,
+            ]),
+            {
+              filename: "TEST-groq-reference.pdf",
+              contentType: "application/pdf",
+            },
+          )
+          .expect(201)
+      ).body;
+      const doc = (await get(docs + "/" + upload.documentId).expect(200)).body;
+      await post(`${docs}/${doc.id}/actions/approve`)
+        .send({
+          requestId: randomUUID(),
+          version: doc.version,
+          fileId: upload.fileId,
+          reason: "TEST synthetic acceptance only",
+        })
+        .expect(200);
+      await app
+        .get(DocumentIndexer)
+        .runOnce({ orgId: org.id, machineId: machine.id });
+    }
+    const chat = async (question, chatId) =>
+      (
+        await post(assistant + "/chat", "operator")
+          .send({ question, chatId, requestId: randomUUID() })
+          .expect(200)
+      ).body;
+    const listStart = usage.length;
+    const list = await chat("What SOPs and manuals do you have?");
+    assert.equal(list.turn.answer.status, "REFERENCE_LIST");
+    assert.equal(list.turn.answer.references.length, 2);
+    assert.equal(usage.length, listStart);
+    const pair = (await chat("summarise boht the document", list.chatId)).turn
+      .answer;
+    assert.equal(pair.status, "ANSWERED", pair.message);
+    assert.deepEqual(pair.references, list.turn.answer.references);
+    for (const reference of pair.references) {
+      assert(pair.sources.some((source) => source.title === reference.title));
+      assert(
+        pair.message.includes(
+          `${reference.title} · file revision 1 — Verified summary`,
+        ),
+        pair.message,
+      );
+    }
+    assert(
+      pair.statements.some((statement) =>
+        /training|unapproved/i.test(statement.text),
+      ),
+    );
+    assert(pair.sources.every((source) => source.page === 1));
+    const second = (await chat("What about the second one?", list.chatId)).turn
+      .answer;
+    assert.equal(second.status, "ANSWERED", second.message);
+    assert(second.sources.length > 0);
+    assert(
+      second.sources.every(
+        (source) => source.title === pair.references[1].title,
+      ),
+    );
+  }
   assert(
-    usage.every((attempt) => attempt.model === settings(config).answerModel),
+    usage
+      .filter((attempt) => attempt.status === 200)
+      .every((attempt) => attempt.model === settings(config).answerModel),
   );
   const result = {
     passed: true,
-    provider: "commandcode",
+    provider,
     model: settings(config).answerModel,
     localEmbeddings: !keyword,
     retrievalMode: settings(config).retrievalMode,
@@ -367,16 +493,20 @@ try {
   };
   await mkdir(".local", { recursive: true });
   await writeFile(
-    keyword
-      ? ".local/keyword-latency-live-e2e.json"
-      : ".local/commandcode-live-e2e.json",
+    groq
+      ? ".local/groq-live-e2e.json"
+      : keyword
+        ? ".local/keyword-latency-live-e2e.json"
+        : ".local/commandcode-live-e2e.json",
     JSON.stringify(result, null, 2),
   );
   console.log(JSON.stringify(result, null, 2));
 } finally {
   await mkdir(".local", { recursive: true });
   await writeFile(
-    ".local/hybrid-live-attempt-usage.json",
+    groq
+      ? ".local/groq-live-attempt-usage.json"
+      : ".local/hybrid-live-attempt-usage.json",
     JSON.stringify(usage, null, 2),
   );
   global.fetch = actualFetch;

@@ -58,6 +58,8 @@ test("production process gets only runtime settings; owner, test and unrelated c
     VERCEL_TOKEN: "private-token",
     NEXT_PUBLIC_API_URL: "private-token",
     COMMANDCODE_API_KEY: "test-only-private-commandcode-key",
+    GROQ_API_KEY: "test-only-private-groq-key",
+    GROQ_ZDR_CONFIRMED: "true",
     DOCUMENT_RETRIEVAL_MODE: "keyword",
     PATH: "/usr/bin",
   });
@@ -72,6 +74,16 @@ test("production process gets only runtime settings; owner, test and unrelated c
   ])
     assert.equal(env[k], undefined);
   assert.equal(env.COMMANDCODE_API_KEY, "test-only-private-commandcode-key");
+  assert.equal(env.GROQ_API_KEY, "test-only-private-groq-key");
+  assert.equal(env.GROQ_ZDR_CONFIRMED, "true");
+  assert.throws(
+    () =>
+      webDeploymentConfig({
+        ...publicEnv,
+        NEXT_PUBLIC_GROQ_API_KEY: "private-token",
+      }),
+    /Remove private credentials/,
+  );
   assert.equal(env.DOCUMENT_RETRIEVAL_MODE, "keyword");
   assert.equal(env.PATH, "/usr/bin");
   assert.equal(

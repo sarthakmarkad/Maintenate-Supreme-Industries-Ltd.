@@ -60,7 +60,8 @@ let app: INestApplication,
   answerHook: (() => Promise<void>) | null = null,
   invalid = false,
   extraInvalidQuote = false,
-  verify = true;
+  verify = true,
+  rejectedDocumentId: string | undefined;
 const ai: RagAi = {
   async converse(question, history = []) {
     conversationCalls++;
@@ -115,8 +116,11 @@ const ai: RagAi = {
       ],
     };
   },
-  async verify() {
-    return verify;
+  async verify(_question, passages) {
+    return (
+      verify &&
+      !passages.some((source) => source.documentId === rejectedDocumentId)
+    );
   },
 };
 const base = "/api/machines/WH-C/assistant",
@@ -1040,7 +1044,9 @@ test("summary drops individually unverifiable quotes, discloses omissions and st
     assert.equal(denied.reason, "SUPPORT_CHECK_FAILED");
     assert(
       denied.statements.every((s: any) =>
-        denied.sources.some((p: any) => s.text === p.text),
+        denied.sources.some(
+          (p: any) => p.text.includes(s.text) && s.text.length <= 300,
+        ),
       ),
     );
   } finally {
@@ -1070,7 +1076,15 @@ test("summary drops individually unverifiable quotes, discloses omissions and st
 });
 
 test("a timed-out summary supplies labeled exact reference text with unchanged scope and approval checks", async () => {
-  const r = await upload(null, undefined, "TEST Timeout Reference");
+  const r = await upload(
+    null,
+    Array.from(
+      { length: 5 },
+      (_, i) =>
+        `Page cue ${i + 1}. ${text} ${"Record only visible test observations. ".repeat(22)}`,
+    ),
+    "TEST Timeout Reference",
+  );
   await action(await detail(r.documentId));
   await ready();
   answerHook = async () => {
@@ -1083,9 +1097,15 @@ test("a timed-out summary supplies labeled exact reference text with unchanged s
     assert.equal(a.status, "REFERENCE_EXCERPTS");
     assert.equal(a.reason, "AI_PROVIDER_UNAVAILABLE");
     assert(a.message.includes("verbatim"));
+    assert.equal(a.coverage.scope, "EXCERPTS");
+    assert.deepEqual(a.coverage.pages, [1, 2, 3]);
+    assert.equal(a.coverage.totalPages, 5);
+    assert.equal(a.statements.length, 3);
     assert(
       a.statements.every((s: any) =>
-        a.sources.some((p: any) => s.text === p.text),
+        a.sources.some(
+          (p: any) => p.text.includes(s.text) && s.text.length <= 300,
+        ),
       ),
     );
   } finally {
@@ -1119,4 +1139,159 @@ test("standalone greetings need no provider while clear document follow-ups reta
   assert.equal(followup.turn.answer.status, "ANSWERED");
   assert(followup.turn.answer.statements[0].citations.length);
   assert.equal(conversationCalls, calls);
+});
+
+test("a named pair and typo follow-ups keep independently checked sections and disclose an unready reference", async () => {
+  const a = await upload(
+    null,
+    undefined,
+    "TEST WH-C Temperature Inspection SOP",
+  );
+  const b = await upload(null, undefined, "TEST Blown Film Setup Manual");
+  await action(await detail(a.documentId));
+  await ready();
+  await action(await detail(b.documentId));
+  const before = conversationCalls;
+  const named =
+    "summarize the whc temperature inspection as well as blown film setup manual as well";
+  const partial = (await message(named, "head").expect(200)).body;
+  assert.equal(partial.turn.answer.status, "ANSWERED");
+  assert.equal(partial.turn.answer.statements.length, 1);
+  assert.match(
+    partial.turn.answer.message,
+    /Blown Film Setup Manual.*Index not ready/,
+  );
+  await ready();
+  for (const question of [
+    "what so botht the documents have provide me a summary on what botht the documents include",
+    "summarise boht the document",
+    named,
+  ]) {
+    const answer = (await message(question, "head", partial.chatId).expect(200))
+      .body.turn.answer;
+    assert.equal(answer.status, "ANSWERED");
+    assert.deepEqual(
+      new Set(answer.references.map((ref: any) => ref.documentId)),
+      new Set([a.documentId, b.documentId]),
+    );
+    assert.equal(answer.statements.length, 2);
+    const supportedBy = answer.statements.map((statement: any) => {
+      assert.match(statement.text, /training reference/);
+      assert(statement.citations.length);
+      return new Set(
+        statement.citations.map((citation: any) => {
+          const source = answer.sources.find(
+            (source: any) => source.id === citation.sourceId,
+          );
+          assert(source.text.includes(citation.quote));
+          return source.documentId;
+        }),
+      );
+    });
+    assert.deepEqual(
+      new Set(supportedBy.flatMap((ids: Set<string>) => [...ids])),
+      new Set([a.documentId, b.documentId]),
+    );
+    assert(supportedBy.every((ids: Set<string>) => ids.size === 1));
+  }
+  assert.equal(conversationCalls, before);
+  rejectedDocumentId = b.documentId;
+  try {
+    const degraded = (await message(named, "head").expect(200)).body.turn
+      .answer;
+    assert.equal(degraded.status, "ANSWERED");
+    assert.equal(degraded.statements.length, 2);
+    assert.match(degraded.message, /No verified summary available/);
+    const audit = await db.auditEvent.findFirstOrThrow({
+      where: { orgId, action: "DOCUMENT_AI_ANSWER" },
+      orderBy: { at: "desc" },
+    });
+    assert.deepEqual(
+      (audit.detail as any).referenceResults.map((r: any) => r.reason),
+      ["SUPPORTED", "SUPPORT_CHECK_FAILED"],
+    );
+  } finally {
+    rejectedDocumentId = undefined;
+  }
+  await action(await detail(a.documentId), "withdraw");
+  const stale = (await transcript(partial.chatId, "head").expect(200)).body
+    .turns;
+  assert(stale.every((turn: any) => turn.answer.status === "SOURCE_CHANGED"));
+  await action(await detail(b.documentId), "withdraw");
+});
+
+test("natural coverage, ordinals and section questions use the displayed references", async () => {
+  const a = await upload(null, undefined, "TEST Alpha Indicator SOP");
+  const b = await upload(null, undefined, "TEST Bravo Indicator SOP");
+  await action(await detail(a.documentId));
+  await action(await detail(b.documentId));
+  await ready();
+  const calls = conversationCalls;
+  const catalog = (await message("List approved SOPs", "head").expect(200))
+    .body;
+  // Select a known pair explicitly so this check does not depend on the full catalog.
+  const pair = (
+    await message(
+      "Summarize TEST Bravo Indicator SOP and TEST Alpha Indicator SOP",
+      "head",
+      catalog.chatId,
+    ).expect(200)
+  ).body.turn.answer;
+  assert.deepEqual(
+    pair.references.map((r: any) => r.documentId),
+    [b.documentId, a.documentId],
+  );
+
+  const ambiguous = (
+    await message(
+      "What about the indicator section?",
+      "head",
+      catalog.chatId,
+    ).expect(200)
+  ).body.turn.answer;
+  assert.equal(ambiguous.status, "CLARIFICATION");
+
+  const selectedPair = (
+    await message(
+      "Summarize TEST Bravo Indicator SOP and TEST Alpha Indicator SOP",
+      "head",
+      catalog.chatId,
+    ).expect(200)
+  ).body.turn.answer;
+  assert.equal(selectedPair.statements.length, 2);
+  const coverage = (
+    await message("What do these cover?", "head", catalog.chatId).expect(200)
+  ).body.turn.answer;
+  assert.deepEqual(
+    coverage.references.map((r: any) => r.documentId),
+    [b.documentId, a.documentId],
+  );
+
+  const second = (
+    await message("What about the second one?", "head", catalog.chatId).expect(
+      200,
+    )
+  ).body.turn.answer;
+  assert.equal(second.status, "ANSWERED");
+  assert(second.sources.every((s: any) => s.documentId === a.documentId));
+
+  const section = (
+    await message(
+      "What about the indicator section?",
+      "head",
+      catalog.chatId,
+    ).expect(200)
+  ).body.turn.answer;
+  assert.equal(section.status, "ANSWERED");
+  assert.match(lastQuestion, /topic: indicator\?/);
+  assert(lastPassages.every((s) => s.documentId === a.documentId));
+  assert.equal(conversationCalls, calls);
+
+  await action(await detail(a.documentId), "withdraw");
+  const stale = (
+    await message("What does it cover?", "head", catalog.chatId).expect(200)
+  ).body.turn.answer;
+  assert.equal(stale.status, "CLARIFICATION");
+  assert.equal(conversationCalls, calls);
+  await action(await detail(b.documentId), "withdraw");
 });

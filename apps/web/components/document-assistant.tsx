@@ -474,9 +474,24 @@ export function DocumentAssistant({
     try {
       await navigator.clipboard.writeText(
         turn.answer.statements.length
-          ? turn.answer.statements
-              .map((s) => `- ${formatInlineSteps(s.text)}`)
-              .join("\n\n")
+          ? [
+              ...(turn.answer.reason === "MULTI_REFERENCE_SUMMARY" ||
+              turn.answer.status === "REFERENCE_EXCERPTS"
+                ? [turn.answer.message]
+                : []),
+              ...turn.answer.statements.map((s) => {
+                const source = turn.answer.sources.find(
+                  (source) => source.id === s.citations[0]?.sourceId,
+                );
+                const label =
+                  turn.answer.reason === "MULTI_REFERENCE_SUMMARY" && source
+                    ? `${source.title}\n`
+                    : "";
+                return label
+                  ? `${label}${formatInlineSteps(s.text)}`
+                  : `- ${formatInlineSteps(s.text)}`;
+              }),
+            ].join("\n\n")
           : formatInlineSteps(turn.answer.message),
       );
       setCopied(turn.id);
@@ -732,9 +747,15 @@ export function DocumentAssistant({
                           General knowledge
                         </small>
                       )}
-                      {t.answer.status === "REFERENCE_EXCERPTS" && (
-                        <p className={styles.notice}>{t.answer.message}</p>
-                      )}
+                      {!!t.answer.statements.length &&
+                        (t.answer.status === "REFERENCE_EXCERPTS" ||
+                          t.answer.reason === "MULTI_REFERENCE_SUMMARY") && (
+                          <div className={styles.notice}>
+                            {t.answer.message.split("\n").map((line, index) => (
+                              <p key={index}>{line}</p>
+                            ))}
+                          </div>
+                        )}
                       {t.answer.status === "SOURCE_CHANGED" && (
                         <span className={styles.sourceChanged}>
                           Reference updated
@@ -750,7 +771,13 @@ export function DocumentAssistant({
                         <div className={styles.documentAnswer}>
                           <div className={styles.answerHeading}>
                             <BookOpen size={15} aria-hidden="true" />
-                            <span>Reference highlights</span>
+                            <span>
+                              {t.answer.reason === "MULTI_REFERENCE_SUMMARY"
+                                ? "Requested references"
+                                : t.answer.status === "REFERENCE_EXCERPTS"
+                                  ? "Reference excerpts"
+                                  : "Reference highlights"}
+                            </span>
                             <small>
                               {t.answer.statements.length}{" "}
                               {t.answer.statements.length === 1
@@ -761,6 +788,18 @@ export function DocumentAssistant({
                           <ul className={styles.answerPoints}>
                             {t.answer.statements.map((s, i) => (
                               <li key={i}>
+                                {t.answer.reason ===
+                                  "MULTI_REFERENCE_SUMMARY" && (
+                                  <strong>
+                                    {
+                                      t.answer.sources.find(
+                                        (source) =>
+                                          source.id ===
+                                          s.citations[0]?.sourceId,
+                                      )?.title
+                                    }
+                                  </strong>
+                                )}
                                 <ChatReply
                                   text={s.text}
                                   citations={s.citations.map((c, j) => {
@@ -817,13 +856,16 @@ export function DocumentAssistant({
                             {t.answer.coverage.scope ===
                             "FULL_INDEXED_REFERENCE"
                               ? "Source coverage: all indexed text of this reference."
-                              : "This summary covers retrieved excerpts, not every instruction in the document."}
+                              : t.answer.status === "REFERENCE_EXCERPTS"
+                                ? "Source coverage: short excerpts."
+                                : "Source coverage: a limited selection of indexed text."}
                             {t.answer.coverage.pages?.length
                               ? ` Pages: ${t.answer.coverage.pages.join(", ")}.`
                               : ""}
                           </small>
                         )}
-                      {t.answer.coverage.ready < t.answer.coverage.approved &&
+                      {t.answer.reason !== "MULTI_REFERENCE_SUMMARY" &&
+                        t.answer.coverage.ready < t.answer.coverage.approved &&
                         t.answer.status === "ANSWERED" && (
                           <small className={styles.partial}>
                             Some approved references are still getting ready.
@@ -1120,7 +1162,7 @@ export function DocumentAssistant({
                     <span className={styles.sourceNumber}>{s.id.slice(1)}</span>
                     <h3>{s.title}</h3>
                     <p>
-                      Approved version {s.fileNumber} · Page {s.page}
+                      Approved file revision {s.fileNumber} · Page {s.page}
                     </p>
                     {[
                       ...new Set(

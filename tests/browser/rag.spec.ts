@@ -66,7 +66,7 @@ async function fixture(
       : {
           status: fallback ? "REFERENCE_EXCERPTS" : "ANSWERED",
           message: fallback
-            ? "I could not finish a verified AI summary. Here is the reference text verbatim instead; this is not a generated summary."
+            ? "I could not verify a summary. These short verbatim excerpts cover only the pages shown. Check the PDF for draft or training warnings before using any excerpt."
             : "Answer from approved references.",
           policy: "approved-documents-v1",
           coverage: {
@@ -330,7 +330,7 @@ for (const role of [
       page.getByRole("heading", { name: "Sources for this reply" }),
     ).toBeVisible();
     await expect(
-      page.getByText("Approved version 1 · Page 1", { exact: true }),
+      page.getByText("Approved file revision 1 · Page 1", { exact: true }),
     ).toBeVisible();
     await expect(page.locator("blockquote")).toContainText(
       "Inspect the visible indicator",
@@ -601,7 +601,7 @@ for (const coverage of ["FULL_INDEXED_REFERENCE", "EXCERPTS"] as const) {
     await expect(reply).toContainText(
       coverage === "FULL_INDEXED_REFERENCE"
         ? "all indexed text"
-        : "not every instruction",
+        : "a limited selection of indexed text",
     );
     await expect(reply).toContainText("Pages: 1, 2, 3, 4");
   });
@@ -627,22 +627,14 @@ test("an omitted summary statement is disclosed rather than presented as a compl
 test("provider fallback is labeled as verbatim reference text and retains citations and coverage", async ({
   page,
 }) => {
-  await fixture(
-    page,
-    "MAINTENANCE_HEAD",
-    "ready",
-    0,
-    "FULL_INDEXED_REFERENCE",
-    0,
-    true,
-  );
+  await fixture(page, "MAINTENANCE_HEAD", "ready", 0, "EXCERPTS", 0, true);
   await send(page, "Summarize the SOP");
   const reply = page.getByRole("article", {
     name: "Assistant reply 1",
     exact: true,
   });
-  await expect(reply).toContainText("not a generated summary");
-  await expect(reply).toContainText("all indexed text");
+  await expect(reply).toContainText("I could not verify a summary");
+  await expect(reply).toContainText("Source coverage: short excerpts.");
   await expect(
     reply.getByRole("button", { name: "View 1 source" }),
   ).toBeVisible();

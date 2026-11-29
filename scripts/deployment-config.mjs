@@ -9,6 +9,8 @@ const runtimeKeys = [
   "SUPABASE_PUBLISHABLE_KEY",
   "DOCUMENT_AI_PROVIDER",
   "DOCUMENT_RETRIEVAL_MODE",
+  "GROQ_API_KEY",
+  "GROQ_ZDR_CONFIRMED",
   "COMMANDCODE_API_KEY",
   "COMMANDCODE_MODEL",
   "COMMANDCODE_BASE_URL",
@@ -79,7 +81,7 @@ export function webDeploymentConfig(env) {
   const forbidden = Object.keys(env).filter(
     (k) =>
       k.startsWith("NEXT_PUBLIC_") &&
-      /SECRET|PASSWORD|DATABASE|DIRECT_URL|COMMANDCODE|RESEND|OPENAI|SERVICE_ROLE/.test(
+      /SECRET|PASSWORD|DATABASE|DIRECT_URL|COMMANDCODE|GROQ|RESEND|OPENAI|SERVICE_ROLE/.test(
         k,
       ),
   );

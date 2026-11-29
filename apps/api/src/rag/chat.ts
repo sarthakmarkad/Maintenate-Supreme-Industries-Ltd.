@@ -257,11 +257,21 @@ export class DocumentChatService {
               : ("DOCUMENTS" as const),
             referenceIds: [
               ...new Set(
-                [...t.answer.sources, ...(t.answer.references ?? [])].map(
+                (t.answer.references ?? t.answer.sources).map(
                   (s) => s.documentId,
                 ),
               ),
             ],
+            referenceApprovals: Object.fromEntries(
+              (t.answer.references ?? t.answer.sources).map((s) => [
+                s.documentId,
+                s.approvalId,
+              ]),
+            ),
+            orderedReferences:
+              t.answer.status === "REFERENCE_LIST" ||
+              t.answer.status === "CLARIFICATION" ||
+              t.answer.reason === "MULTI_REFERENCE_SUMMARY",
           })),
           current,
         };

@@ -12479,7 +12479,8 @@
             "type": "string",
             "enum": [
               "commandcode",
-              "openai"
+              "openai",
+              "groq"
             ]
           },
           "embeddingModel": {

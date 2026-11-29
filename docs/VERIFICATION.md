@@ -921,3 +921,23 @@ Documentation explains that the latest confirmed successful mapping is remembere
 ## Approved import correction release — 2 November 2026
 
 Owner explicitly approved publishing both the WHB1 correction and the reusable mapping flow. The combined release retains the recorded 189 unit, 19 isolated database and 28 browser-case acceptance plus TypeScript/production build evidence. Publication includes source/contracts/docs only; no database migration, original workbook changes, historical record movement or operational import. Hosted import acceptance remains a separate user action after the API deployment completes.
+
+## Maintenate two-reference summary follow-ups
+
+Local verification passed `npm run typecheck`, all 190 unit/provider-contract tests from `npm test`, all 30 document assistant integration tests against the isolated local `_test` database, and all 66 desktop/mobile browser fixtures in `rag.spec.ts`. The added fixtures cover the reported catalog-to-summary wording, ambiguous requests, an approved reference with an unready index, a mixed verified-summary and support-rejected excerpt reply, per-reference audit reasons, and history redaction after withdrawal. A timeout fixture checks that excerpts remain exact, short, ordered by page and labeled with the pages actually shown.
+
+Summary retrieval now reads up to eight ordered chunks per reference, using all chunks for short references and a spaced sample for longer ones. This limits coverage for long references. The fixtures used synthetic PDFs and provider doubles. Live model behavior and the exact audit reasons for the two earlier production fallbacks were not verified. No hosted data or settings were changed.
+
+## Maintenate natural document follow-ups
+
+Local verification passed `npm run typecheck`, all 191 unit and provider-contract tests from `npm test`, and all 31 document assistant integration tests against the isolated test database. The new fixtures cover natural coverage questions, displayed ordinal order, a section search confined to the selected reference, clarification across multiple references, and a follow-up after a cited approval is withdrawn. They also check that these routes skip the conversation classifier and that an unrelated topic and a question about available settings avoid the new shortcuts.
+
+Plural coverage supports a displayed pair. Larger sets ask for a reference or pair. Ordinals use explicit lists and multi-reference replies. Section questions use the named topic against the selected reference's index. The integration checks used synthetic PDFs and provider doubles. Browser and hosted provider behavior were outside this pass.
+
+## Groq document-chat provider
+
+Added an explicit Groq backend option for `openai/gpt-oss-120b` with strict chat-completion schemas and an operator confirmation of organization Zero Data Retention. Existing keyword indexes, exact citation checks and model support verification are reused. The test suite checks the selected credential, prevention of accidental fallback or embedding requests, structured answer and verifier contracts, invalid evidence IDs, 429 handling, and rejection of browser-exposed Groq keys.
+
+Type checking, all 193 unit/provider-contract tests, 36 isolated document/keyword integration tests and all 66 chatbot browser fixtures passed. The first browser run lost its local web server after a Next.js advisory notice; all fixtures passed when restarted. The initial real Groq test reached the model over HTTP 200 but the verifier rejected a factual claim that omitted its training context. The revised generation instruction explicitly retains that context even for one factual statement. A subsequent run verified the cited label and reporting follow-up and then reached Groq's free token limit. The acceptance harness respects short `Retry-After` delays for synthetic tests. The deployed chatbot and credentials were not changed.
+
+The paced real-provider run passed using synthetic PDFs and the isolated local `_test` database. It verified both cited summaries from “summarise boht the document,” the second-reference follow-up, safe abstention on an unsupported operating limit, private/redacted history, and retry idempotency. It used zero embedding requests. Groq returned 18 successful inference responses and 13 HTTP 429 responses during the run. The test harness serialized inference and retried short rate limits. Production calls still use the normal rate-limit handling, so this run does not establish Free tier capacity for staff use. Private aggregate evidence is in `.local/groq-live-e2e.json`.

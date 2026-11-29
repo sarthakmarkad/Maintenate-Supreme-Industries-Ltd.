@@ -14,7 +14,7 @@ export class DocumentAiIndexDto {
   @ApiProperty({ type: String, nullable: true }) error!: string | null;
 }
 export class DocumentAiStatusDto {
-  @ApiProperty({ enum: ["commandcode", "openai"] }) provider!: string;
+  @ApiProperty({ enum: ["commandcode", "openai", "groq"] }) provider!: string;
   @ApiProperty() embeddingModel!: string;
   @ApiProperty() configured!: boolean;
   @ApiProperty() canManage!: boolean;

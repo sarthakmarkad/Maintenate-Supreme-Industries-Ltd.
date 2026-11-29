@@ -27,14 +27,53 @@ import {
 } from "./policy";
 import {
   catalogRequest,
+  contextualRequest,
+  contextualTargets,
+  normalizeDocumentWording,
   explicitDocumentSummary,
   summaryRequest,
-  selectReference,
+  selectSummaryReferences,
   immediateConversation,
   documentFollowup,
 } from "./planning";
 import { currentApproved, type Approved } from "./store";
 import { keywordQuery } from "./keyword";
+function wasApproved(
+  source: Pick<Approved, "fileId" | "approvalId">,
+  current: Approved[],
+) {
+  return current.some(
+    (entry) =>
+      entry.fileId === source.fileId && entry.approvalId === source.approvalId,
+  );
+}
+
+function referenceExcerpts(passages: Passage[]) {
+  const pages = new Set<number>();
+  const excerpts: Awaited<ReturnType<RagAi["answer"]>>["statements"] = [];
+  for (const passage of passages) {
+    if (pages.has(passage.page)) continue;
+    const text = Array.from(passage.text).slice(0, 300).join("");
+    const sentence = /^.{40,}[.!?](?=\s|$)/s.exec(text)?.[0];
+    const quote =
+      sentence ??
+      (passage.text.length > text.length
+        ? text.slice(
+            0,
+            text.lastIndexOf(" ") > 0 ? text.lastIndexOf(" ") : text.length,
+          )
+        : text);
+    if (excerpts.some((excerpt) => excerpt.text === quote)) continue;
+    pages.add(passage.page);
+    excerpts.push({
+      text: quote,
+      citations: [{ sourceId: passage.id, quote }],
+    });
+    if (excerpts.length === 3) break;
+  }
+  return excerpts;
+}
+
 @Injectable()
 export class DocumentAiService {
   private busy = new Set<string>();
@@ -171,7 +210,6 @@ export class DocumentAiService {
     sources: Approved[],
     question: string,
     vector: number[] | null,
-    perDocument = 3,
   ) {
     const ids = sources.map((s) => s.fileId),
       profile = settings(this.config).profile;
@@ -222,10 +260,7 @@ export class DocumentAiService {
     );
     const chosen: Passage[] = [];
     for (const row of rows) {
-      if (
-        chosen.filter((x) => x.documentId === row.documentId).length >=
-        perDocument
-      )
+      if (chosen.filter((x) => x.documentId === row.documentId).length >= 3)
         continue;
       if (
         chosen.some(
@@ -253,7 +288,7 @@ export class DocumentAiService {
         documentVersion: s.version,
         approvalId: s.approvalId,
       });
-      if (chosen.length === (perDocument === 3 ? 6 : 8)) break;
+      if (chosen.length === 6) break;
     }
     return chosen;
   }
@@ -295,23 +330,30 @@ export class DocumentAiService {
       };
     });
   }
-  private async completeReference(source: Approved) {
-    const index = await this.db.documentRagIndex.findFirst({
+  private async summaryEvidence(
+    tx: Prisma.TransactionClient,
+    source: Approved,
+  ) {
+    const index = await tx.documentRagIndex.findFirst({
       where: {
         fileId: source.fileId,
+        orgId: source.orgId,
+        machineId: source.machineId,
         profile: settings(this.config).profile,
         status: "READY",
       },
     });
-    if (!index || index.chunkCount === null || index.chunkCount > 8)
-      return null;
-    const chunks = await this.db.documentRagChunk.findMany({
-      where: { indexId: index.id },
+    if (!index?.chunkCount) return null;
+    const count = index.chunkCount;
+    const ordinals = Array.from({ length: Math.min(8, count) }, (_, i) =>
+      count <= 8 ? i : Math.floor((i * (count - 1)) / 7),
+    );
+    const chunks = await tx.documentRagChunk.findMany({
+      where: { indexId: index.id, ordinal: { in: ordinals } },
       orderBy: { ordinal: "asc" },
-      take: 9,
     });
-    if (chunks.length !== index.chunkCount || chunks.length > 8) return null;
     return {
+      complete: chunks.length === index.chunkCount,
       totalPages: index.pageCount ?? 0,
       passages: chunks.map(
         (row, i): Passage => ({
@@ -353,6 +395,7 @@ export class DocumentAiService {
         ? { mode: "GENERAL" as const, reply: immediate }
         : requiresDocuments(question) ||
             explicitDocumentSummary(question) ||
+            contextualRequest(normalizeDocumentWording(question), history) ||
             documentFollowup(question, history)
           ? { mode: "DOCUMENTS" as const, reply: "" }
           : await this.ai.converse(question, history);
@@ -375,6 +418,104 @@ export class DocumentAiService {
     } finally {
       this.busy.delete(user.userId);
     }
+  }
+  private async generate(
+    question: string,
+    history: ChatContext[],
+    passages: Passage[],
+    summary: boolean,
+    complete: boolean,
+  ) {
+    let answer = {
+      status: "INSUFFICIENT_EVIDENCE" as
+        | "ANSWERED"
+        | "INSUFFICIENT_EVIDENCE"
+        | "CONFLICTING_SOURCES"
+        | "REFERENCE_EXCERPTS",
+      statements: [] as Awaited<ReturnType<RagAi["answer"]>>["statements"],
+    };
+    let omittedStatements = 0;
+    let reason = passages.length ? "MODEL_ABSTAINED" : "NO_RELEVANT_PASSAGES";
+    if (passages.length) {
+      try {
+        const generated = await this.ai.answer(
+          question +
+            (summary && !complete
+              ? " [Only excerpts are available: summarize these and do not claim all instructions are covered.]"
+              : ""),
+          passages,
+          history,
+        );
+        const retained =
+          summary && generated.status === "ANSWERED"
+            ? generated.statements.filter((statement) => {
+                try {
+                  validateCitations(
+                    { status: "ANSWERED", statements: [statement] },
+                    passages,
+                  );
+                  return true;
+                } catch (e) {
+                  if (e instanceof RagError) return false;
+                  throw e;
+                }
+              })
+            : generated.statements;
+        omittedStatements = generated.statements.length - retained.length;
+        const draft = validateCitations(
+          { ...generated, statements: retained },
+          passages,
+        );
+        if (
+          draft.status === "INSUFFICIENT_EVIDENCE" ||
+          (await this.ai.verify(question, passages, draft, history))
+        ) {
+          answer = draft;
+          reason =
+            draft.status === "INSUFFICIENT_EVIDENCE"
+              ? "MODEL_ABSTAINED"
+              : omittedStatements
+                ? "SUPPORTED_PARTIAL"
+                : "SUPPORTED";
+        } else reason = "SUPPORT_CHECK_FAILED";
+      } catch (e) {
+        if (e instanceof RagError) reason = e.code;
+        if (
+          !(
+            e instanceof RagError &&
+            [
+              "INVALID_CITATIONS",
+              "UNSUPPORTED_NUMBERS",
+              "AI_INVALID_RESPONSE",
+              ...(summary
+                ? [
+                    "AI_INCOMPLETE_RESPONSE",
+                    "AI_PROVIDER_UNAVAILABLE",
+                    "AI_PROVIDER_FAILED",
+                    "AI_RATE_LIMITED",
+                    "AI_QUOTA_EXCEEDED",
+                  ]
+                : []),
+            ].includes(e.code)
+          )
+        )
+          throw e;
+      }
+    }
+    if (
+      summary &&
+      passages.length &&
+      answer.status === "INSUFFICIENT_EVIDENCE"
+    ) {
+      // A mechanical quotation is not an unchecked generated summary. Keep
+      // the provider/verification reason and clearly label this degraded path.
+      answer = {
+        status: "REFERENCE_EXCERPTS",
+        statements: referenceExcerpts(passages),
+      };
+      omittedStatements = 0;
+    }
+    return { answer, reason, omittedStatements };
   }
   async ask(
     user: Principal,
@@ -400,20 +541,38 @@ export class DocumentAiService {
         "NO_APPROVED_DOCUMENTS",
         "No approved manual or SOP is available. Ask the Maintenance head to approve a reference first.",
       );
-    const summary = summaryRequest(question);
-    const target = summary
-      ? selectReference(question, initial.sources, history)
-      : null;
-    if (summary && initial.sources.length > 1 && !target)
+    const wording = normalizeDocumentWording(question);
+    const contextual = contextualRequest(wording, history);
+    const section = contextual?.kind === "section" ? contextual.topic : null;
+    const summary = contextual
+      ? contextual.kind !== "section"
+      : summaryRequest(wording);
+    const targets = contextual
+      ? contextualTargets(contextual, initial.sources, history)
+      : summary
+        ? selectSummaryReferences(wording, initial.sources, history)
+        : [];
+    if ((summary || contextual) && !targets.length)
       return {
         ...empty(
           "CLARIFICATION",
-          "Which reference should I summarize? Please include its title: " +
-            initial.sources.map((s) => s.title).join("; "),
+          (section
+            ? `Which approved reference should I check for “${section}”?`
+            : contextual
+              ? "Which approved reference or pair should I summarize?"
+              : "Which reference should I summarize?") +
+            "\n" +
+            initial.sources.map((s) => `• ${s.title}`).join("\n"),
         ),
         references: this.referenceList(initial.sources),
       };
-    const selectedSources = target ? [target] : initial.sources;
+    const selectedSources = targets.length ? targets : initial.sources;
+    const multiple = targets.length > 1;
+    const answerQuestion = section
+      ? `What does the supplied reference say about this section or topic: ${section}?`
+      : contextual
+        ? "Summarize what the supplied reference covers. Retain applicable draft or training qualifications."
+        : question;
     if (!settings(this.config).configured)
       throw new ServiceUnavailableException(
         "Document AI is not configured on the backend.",
@@ -429,160 +588,127 @@ export class DocumentAiService {
           status: "READY",
         },
       });
-      if (!ready)
+      if (!ready && !multiple)
         return empty(
           "INDEXING_REQUIRED",
           "Approved documents are not ready for questions. Check indexing status below.",
         );
       const documentHistory = history.filter((h) => h.mode !== "GENERAL");
-      const retrievalQuestion = documentHistory.length
-        ? settings(this.config).retrievalMode === "keyword"
-          ? `${question}\n${documentHistory.at(-1)!.question.slice(0, 300)}\n${documentHistory[0].question.slice(0, 400)}`
-          : `${documentHistory[0].question.slice(0, 400)}\n${documentHistory.at(-1)!.question.slice(0, 300)}\n${question}`
-        : question;
-      const complete = target ? await this.completeReference(target) : null;
+      const retrievalQuestion =
+        section ??
+        (documentHistory.length
+          ? settings(this.config).retrievalMode === "keyword"
+            ? `${question}\n${documentHistory.at(-1)!.question.slice(0, 300)}\n${documentHistory[0].question.slice(0, 400)}`
+            : `${documentHistory[0].question.slice(0, 400)}\n${documentHistory.at(-1)!.question.slice(0, 300)}\n${question}`
+          : question);
       const vector =
-        complete || settings(this.config).retrievalMode === "keyword"
+        summary || settings(this.config).retrievalMode === "keyword"
           ? null
           : validateVectors(
               await this.ai.embed([retrievalQuestion], "query"),
               1,
             )[0];
-      const { sources, passages, currentReady } = await this.db.$transaction(
+      const { sources, groups, currentReady } = await this.db.$transaction(
         async (tx) => {
-          const c = await this.orders.context(tx, user, code),
-            approved = await currentApproved(tx, c.scope),
-            sources = target
-              ? approved.filter((s) => s.documentId === target.documentId)
-              : approved;
-          if (
-            target &&
-            !sources.some(
-              (s) =>
-                s.fileId === target.fileId &&
-                s.approvalId === target.approvalId,
-            )
-          )
+          const c = await this.orders.context(tx, user, code);
+          const approved = await currentApproved(tx, c.scope);
+          if (targets.some((target) => !wasApproved(target, approved)))
             throw new ConflictException(
               "The selected reference changed. Reload and ask again.",
             );
+          const sources = targets.length ? targets : approved;
+          if (summary) {
+            const evidence = await Promise.all(
+              targets.map((target) => this.summaryEvidence(tx, target)),
+            );
+            let nextId = 1;
+            return {
+              sources,
+              currentReady: evidence.filter(Boolean).length,
+              groups: evidence.map((entry) => ({
+                complete: entry?.complete ?? false,
+                totalPages: entry?.totalPages,
+                passages: (entry?.passages ?? []).map((passage) => ({
+                  ...passage,
+                  id: `S${nextId++}`,
+                })),
+              })),
+            };
+          }
           return {
             sources,
             currentReady: await tx.documentRagIndex.count({
               where: {
                 ...c.scope,
-                fileId: { in: sources.map((s) => s.fileId) },
+                fileId: { in: sources.map((source) => source.fileId) },
                 profile: settings(this.config).profile,
                 status: "READY",
               },
             }),
-            passages: complete
-              ? complete.passages
-              : sources.length
-                ? await this.retrieve(
-                    tx,
-                    sources,
-                    retrievalQuestion,
-                    vector,
-                    summary ? 8 : 3,
-                  )
-                : [],
+            groups: [
+              {
+                complete: false,
+                totalPages: undefined,
+                passages: sources.length
+                  ? await this.retrieve(tx, sources, retrievalQuestion, vector)
+                  : [],
+              },
+            ],
           };
         },
         { isolationLevel: Prisma.TransactionIsolationLevel.RepeatableRead },
       );
-      let answer = {
-        status: "INSUFFICIENT_EVIDENCE" as
-          | "ANSWERED"
-          | "INSUFFICIENT_EVIDENCE"
-          | "CONFLICTING_SOURCES"
-          | "REFERENCE_EXCERPTS",
-        statements: [] as Awaited<ReturnType<RagAi["answer"]>>["statements"],
-      };
-      let omittedStatements = 0;
-      let reason = passages.length ? "MODEL_ABSTAINED" : "NO_RELEVANT_PASSAGES";
-      if (passages.length) {
-        try {
-          const generated = await this.ai.answer(
-            question +
-              (summary && !complete
-                ? " [Only excerpts are available: summarize these and do not claim all instructions are covered.]"
-                : ""),
-            passages,
+      const passages = groups.flatMap((group) => group.passages);
+      const generated = await Promise.allSettled(
+        groups.map((group) =>
+          this.generate(
+            multiple
+              ? "Summarize what the supplied reference covers in one concise cited section. Retain applicable draft or training qualifications."
+              : answerQuestion,
             history,
-          );
-          const retained =
-            summary && generated.status === "ANSWERED"
-              ? generated.statements.filter((statement) => {
-                  try {
-                    validateCitations(
-                      { status: "ANSWERED", statements: [statement] },
-                      passages,
-                    );
-                    return true;
-                  } catch (e) {
-                    if (e instanceof RagError) return false;
-                    throw e;
-                  }
-                })
-              : generated.statements;
-          omittedStatements = generated.statements.length - retained.length;
-          const draft = validateCitations(
-            { ...generated, statements: retained },
-            passages,
-          );
-          if (
-            draft.status === "INSUFFICIENT_EVIDENCE" ||
-            (await this.ai.verify(question, passages, draft, history))
-          ) {
-            answer = draft;
-            reason =
-              draft.status === "INSUFFICIENT_EVIDENCE"
-                ? "MODEL_ABSTAINED"
-                : omittedStatements
-                  ? "SUPPORTED_PARTIAL"
-                  : "SUPPORTED";
-          } else reason = "SUPPORT_CHECK_FAILED";
-        } catch (e) {
-          if (e instanceof RagError) reason = e.code;
-          if (
-            !(
-              e instanceof RagError &&
-              [
-                "INVALID_CITATIONS",
-                "UNSUPPORTED_NUMBERS",
-                "AI_INVALID_RESPONSE",
-                ...(summary
-                  ? [
-                      "AI_INCOMPLETE_RESPONSE",
-                      "AI_PROVIDER_UNAVAILABLE",
-                      "AI_PROVIDER_FAILED",
-                      "AI_RATE_LIMITED",
-                      "AI_QUOTA_EXCEEDED",
-                    ]
-                  : []),
-              ].includes(e.code)
-            )
+            group.passages,
+            summary,
+            group.complete,
+          ),
+        ),
+      );
+      const results = generated.map((result) => {
+        if (result.status === "rejected") throw result.reason;
+        return result.value;
+      });
+      const { answer, reason } = results[0];
+      const statements = multiple
+        ? results.flatMap(({ answer }) => {
+            if (!answer.statements.length) return [];
+            return [
+              {
+                text: answer.statements
+                  .map((statement) => statement.text)
+                  .join("\n\n"),
+                citations: answer.statements.flatMap(
+                  (statement) => statement.citations,
+                ),
+              },
+            ];
+          })
+        : answer.statements;
+      const status = multiple
+        ? results.some(
+            (result) => result.answer.status === "CONFLICTING_SOURCES",
           )
-            throw e;
-        }
-      }
-      if (
-        summary &&
-        passages.length &&
-        answer.status === "INSUFFICIENT_EVIDENCE"
-      ) {
-        // A mechanical quotation is not an unchecked generated summary. Keep
-        // the provider/verification reason and clearly label this degraded path.
-        answer = {
-          status: "REFERENCE_EXCERPTS",
-          statements: passages.map((p) => ({
-            text: p.text,
-            citations: [{ sourceId: p.id, quote: p.text }],
-          })),
-        };
-        omittedStatements = 0;
-      }
+          ? "CONFLICTING_SOURCES"
+          : results.some((result) => result.answer.status === "ANSWERED")
+            ? "ANSWERED"
+            : statements.length
+              ? "REFERENCE_EXCERPTS"
+              : "INDEXING_REQUIRED"
+        : answer.status;
+      const resultReason = multiple ? "MULTI_REFERENCE_SUMMARY" : reason;
+      const omitted = results.reduce(
+        (total, result) => total + result.omittedStatements,
+        0,
+      );
+      const complete = groups.every((group) => group.complete);
       // Verify every supplied passage, including ones omitted by the model. A revoked approval invalidates the whole answer.
       await this.db.$transaction(async (tx) => {
         await this.orders.context(tx, user, code);
@@ -590,11 +716,8 @@ export class DocumentAiService {
         await this.orders.context(tx, user, code);
         const current = await currentApproved(tx, initial.c.scope);
         if (
-          passages.some(
-            (p) =>
-              !current.some(
-                (s) => s.fileId === p.fileId && s.approvalId === p.approvalId,
-              ),
+          [...targets, ...passages].some(
+            (source) => !wasApproved(source, current),
           )
         )
           throw new ConflictException(
@@ -612,9 +735,18 @@ export class DocumentAiService {
               profile: settings(this.config).profile,
               model: settings(this.config).answerModel,
               provider: settings(this.config).provider,
-              status: answer.status,
-              reason,
-              omittedStatements,
+              status,
+              reason: resultReason,
+              omittedStatements: omitted,
+              ...(multiple
+                ? {
+                    referenceResults: results.map((result, i) => ({
+                      fileId: targets[i].fileId,
+                      status: result.answer.status,
+                      reason: result.reason,
+                    })),
+                  }
+                : {}),
               retrievalScope: complete ? "FULL_INDEXED_REFERENCE" : "EXCERPTS",
               sourceChunks: passages.map((p) => p.chunkId),
               actorRole: user.role,
@@ -623,14 +755,31 @@ export class DocumentAiService {
         });
       });
       const used = new Set(
-        answer.statements.flatMap((s) => s.citations.map((c) => c.sourceId)),
+        statements.flatMap((s) => s.citations.map((c) => c.sourceId)),
       );
       return {
-        status: answer.status,
-        reason,
-        message:
-          answer.status === "REFERENCE_EXCERPTS"
-            ? "I could not finish a verified AI summary. Here is the reference text verbatim instead; this is not a generated summary. Keep any training or draft warnings in mind."
+        status,
+        reason: resultReason,
+        message: multiple
+          ? targets
+              .map((target, i) => {
+                const group = groups[i];
+                const result = results[i].answer.status;
+                const detail = !group.passages.length
+                  ? "Index not ready. No summary available."
+                  : result === "REFERENCE_EXCERPTS"
+                    ? "Short verbatim excerpts. No verified summary available."
+                    : result === "CONFLICTING_SOURCES"
+                      ? "Conflicting passages. Ask the Maintenance head to review them."
+                      : group.complete
+                        ? "Verified summary using all indexed text."
+                        : "Verified summary using a limited selection of indexed text.";
+                return `${target.title} · file revision ${target.number} — ${detail}`;
+              })
+              .join("\n") +
+            "\nLibrary approval does not override draft or training warnings."
+          : status === "REFERENCE_EXCERPTS"
+            ? "I could not verify a summary. These short verbatim excerpts cover only the pages shown. Check the PDF for draft or training warnings before using any excerpt."
             : answer.status === "ANSWERED"
               ? "Answer from approved references. Check the cited passages before applying it."
               : answer.status === "CONFLICTING_SOURCES"
@@ -643,25 +792,36 @@ export class DocumentAiService {
                     ].includes(reason)
                   ? "I found reference text, but could not verify a reliable answer from the generated draft. Try a more focused question or view the source PDF in the library."
                   : "I could not find enough supported information in the selected reference text. Please name the reference or ask about a specific section.",
-        statements: answer.statements,
+        statements,
+        ...(multiple ? { references: this.referenceList(targets) } : {}),
         sources: passages
           .filter((p) => used.has(p.id))
           .map(({ similarity, chunkId, indexId, hash, ...s }) => s),
         policy: POLICY,
         coverage: {
-          ...(omittedStatements && answer.status === "ANSWERED"
-            ? { omittedStatements }
+          ...(omitted && status === "ANSWERED"
+            ? { omittedStatements: omitted }
             : {}),
           approved: sources.length,
           ready: currentReady,
-          ...(summary
+          ...(summary && !multiple
             ? {
-                scope: complete ? "FULL_INDEXED_REFERENCE" : "EXCERPTS",
-                referenceTitle: target?.title,
-                pages: [...new Set(passages.map((p) => p.page))].sort(
-                  (a, b) => a - b,
-                ),
-                totalPages: complete?.totalPages,
+                scope:
+                  complete && status !== "REFERENCE_EXCERPTS"
+                    ? "FULL_INDEXED_REFERENCE"
+                    : "EXCERPTS",
+                referenceTitle: targets[0]?.title,
+                pages: [
+                  ...new Set(
+                    passages
+                      .filter(
+                        (p) =>
+                          status !== "REFERENCE_EXCERPTS" || used.has(p.id),
+                      )
+                      .map((p) => p.page),
+                  ),
+                ].sort((a, b) => a - b),
+                totalPages: groups[0].totalPages,
               }
             : {}),
         },

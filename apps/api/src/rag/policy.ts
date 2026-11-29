@@ -26,7 +26,10 @@ export function settings(config: Config) {
     config.DOCUMENT_AI_PROVIDER ??
     (config.COMMANDCODE_API_KEY ? "commandcode" : "openai");
   const local = provider === "commandcode";
-  const keyword = config.DOCUMENT_RETRIEVAL_MODE === "keyword";
+  const groq = provider === "groq";
+  const keyword =
+    config.DOCUMENT_RETRIEVAL_MODE === "keyword" ||
+    (groq && config.DOCUMENT_RETRIEVAL_MODE === undefined);
   const embeddingModel = keyword
     ? "not-required"
     : local
@@ -41,15 +44,21 @@ export function settings(config: Config) {
     provider,
     retrievalMode: keyword ? ("keyword" as const) : ("hybrid" as const),
     configured:
-      Boolean(local ? config.COMMANDCODE_API_KEY : config.OPENAI_API_KEY) &&
+      (groq
+        ? Boolean(config.GROQ_API_KEY) &&
+          config.GROQ_ZDR_CONFIRMED === "true" &&
+          keyword
+        : Boolean(local ? config.COMMANDCODE_API_KEY : config.OPENAI_API_KEY)) &&
       (keyword ||
         !local ||
         /^[a-f0-9]{64}$/.test(config.LOCAL_EMBEDDING_DIGEST ?? LOCAL_DIGEST)) &&
       config.DOCUMENT_AI_ENABLED !== "false",
     embeddingModel,
-    answerModel: local
-      ? (config.COMMANDCODE_MODEL ?? "deepseek/deepseek-v4.1-flash")
-      : (config.OPENAI_ANSWER_MODEL ?? "gpt-5.4-mini-2026-03-17"),
+    answerModel: groq
+      ? "openai/gpt-oss-120b"
+      : local
+        ? (config.COMMANDCODE_MODEL ?? "deepseek/deepseek-v4.1-flash")
+        : (config.OPENAI_ANSWER_MODEL ?? "gpt-5.4-mini-2026-03-17"),
     profile,
   };
 }
@@ -206,6 +215,8 @@ export type ChatContext = {
   answer: string;
   mode?: "GENERAL" | "DOCUMENTS";
   referenceIds?: string[];
+  referenceApprovals?: Record<string, string>;
+  orderedReferences?: boolean;
 };
 export const conversationSchema = z
   .object({
