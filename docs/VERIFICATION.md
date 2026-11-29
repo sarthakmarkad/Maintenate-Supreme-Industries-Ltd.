@@ -945,3 +945,9 @@ The paced real-provider run passed using synthetic PDFs and the isolated local `
 ### Hosted cutover
 
 The owner accepted the local chatbot and requested deployment. The production build passed locally. Commit `d9fe428` was pushed to `main`; Vercel served the updated assistant bundle and Render deployment `dep-dc5ttiff3r2c7388mapg` went live with the verified Groq settings. The deployed API reported a connected database and configured authentication, advertised Groq in its public API contract, and returned 401 for anonymous assistant status. No authenticated production prompt was sent as part of the cutover. The real inference acceptance described above used the isolated sandbox.
+
+## Prisma dependency audit fix
+
+Foundation checks on `d9fe428` and `43f08d3` passed the build and application tests and failed at `npm audit --audit-level=high`. All three high-severity entries traced to the [Effect advisory](https://github.com/advisories/GHSA-7589-6fvf-x4pw) through the pinned Prisma configuration package. The scoped override resolves `effect@3.22.1` for `@prisma/config` and retains Prisma 6.19.3.
+
+A clean `npm ci` installed the patched version and generated the Prisma client. Prisma schema validation, type checking, all 193 unit and provider-contract tests, and `npm audit --audit-level=high` passed locally. The audit still reports one moderate Next.js package entry.
